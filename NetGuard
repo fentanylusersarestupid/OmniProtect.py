@@ -1,0 +1,488 @@
+#!/usr/bin/env python3
+"""
+NetGuard — Defensive MAC/IP Guardian
+
+Features:
+  - Monitors IPv4/IPv6 neighbor tables for unapproved / blocked devices
+  - Detects ARP spoofing and bans spoofing MACs
+  - Enforces Ethernet-level blocks (ebtables)
+  - Enforces IP-level blocks (iptables/ip6tables)
+  - Logs to file and optionally sends webhook alerts
+
+Run as root or with sufficient privileges for firewall and sniffing.
+
+"""
+import pathlib
+import subprocess
+import time
+from datetime import datetime
+import json
+import logging
+import threading
+import time
+import urllib.request
+import urllib.error
+import ipaddress
+import os
+import sys
+import shutil
+import threading
+import subprocess
+import re
+from typing import Optional, Set
+
+from scapy.all import sniff, ARP, Ether, IPv6, ICMPv6ND_NA
+
+# -------------------------------------------------
+# 2️⃣ Configuration / constants
+# -------------------------------------------------
+IFACE = "wlan0"                                   # Wi‑Fi interface to watch
+WHITELIST_PATH = pathlib.Path("/var/lib/netguard/bssid_whitelist.json")
+
+# Example static trust tables (adjust for your network)
+TRUSTED_ARP = {"192.168.1.1": "aa:bb:cc:dd:ee:ff"}
+TRUSTED_NDP = {"fe80::1": "aa:bb:cc:dd:ee:ff"}
+
+# -------------------------------------------------
+# 3️⃣ Persistent‑whitelist helpers
+# -------------------------------------------------
+def load_whitelist() -> set[str]:
+    """Read the JSON file and return a set of lower‑cased MAC strings."""
+    if WHITELIST_PATH.is_file():
+        try:
+            data = json.loads(WHITELIST_PATH.read_text())
+            return {mac.lower() for mac in data.get("bssids", [])}
+        except Exception:
+            logging.warning("Failed to parse whitelist file – starting empty")
+    return set()
+
+
+def save_whitelist(bssids: Set) -> None:
+    """Write the current set of BSSIDs back to disk."""
+    WHITELIST_PATH.parent.mkdir(parents=True, exist_ok=True)
+    WHITELIST_PATH.write_text(
+        json.dumps({"bssids": sorted(bssids)}, indent=2)
+    )
+
+
+# Global in‑memory copy that the rest of the program uses
+WHITELIST = load_whitelist()
+
+# -------------------------------------------------
+# 4️⃣ Remaining helpers (BSSID lookup, banning, etc.)
+# -------------------------------------------------
+def get_current_bssid(interface: str = "wlan0") -> Optional[str]:
+    """
+    Returns the BSSID (MAC address) of the AP the given interface is associated with.
+    If the interface is not connected, returns None.
+    """
+    try:
+        out = subprocess.check_output(["iw", "dev", interface, "link"],
+                                      stderr=subprocess.STDOUT,
+                                      text=True)
+    except subprocess.CalledProcessError:
+        return None                     # interface down or command not found
+
+    # Sample output when connected:
+    # Connected to aa:bb:cc:dd:ee:ff (on wlan0)
+    #     SSID: MyNetwork
+    #     freq: 2412
+    # ...
+    m = re.search(r"Connected to ([0-9a-f:]{17})", out, re.IGNORECASE)
+    return m.group(1).lower() if m else None
+# ================================================================
+#  CONFIGURATION
+# ================================================================
+
+# Approved and explicitly blocked MACs (uppercase)
+APPROVED_MACS = {
+    # "A8:1D:16:B0:AC:01","a0:7f:8a:37:a9:e8"
+}
+
+BLOCKED_MACS = {
+    # "00:16:3E:30:28:37","00:16:3e:55:9b:5c","00:16:3E:FF:5D:BE"
+}
+
+LOG_FILE = "/var/log/netguard.log"
+
+ENABLE_WEBHOOK_ALERTS = False
+WEBHOOK_URL = ""  # e.g., Discord webhook URL
+
+SCAN_INTERVAL = 10  # seconds for neighbor table polling
+
+# ARP spoof detection controls
+ENABLE_ARP_SPOOF_DETECTION = True
+ARP_INTERFACE_FILTER = None  # e.g. "eth0" or None for all
+
+# ================================================================
+#  LOGGING & ALERTING
+# ================================================================
+
+def log_event(message: str) -> None:
+    """Log an event to file and stdout."""
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    entry = f"[{timestamp}] {message}\n"
+
+    try:
+        log_dir = os.path.dirname(LOG_FILE)
+        if log_dir and not os.path.exists(log_dir):
+            os.makedirs(log_dir, exist_ok=True)
+        with open(LOG_FILE, "a") as f:
+            f.write(entry)
+    except Exception as exc:
+        print(f"[LOG ERROR] {exc}", file=sys.stderr)
+
+    # Always echo to stdout as well
+    print(entry, end="")
+
+
+def send_webhook_alert(title: str, content: str) -> None:
+    """Send a webhook alert if enabled."""
+    if not ENABLE_WEBHOOK_ALERTS or not WEBHOOK_URL:
+        return
+
+    payload = {
+        "username": "NetGuard",
+        "content": f"**{title}**\n{content}"
+    }
+
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        WEBHOOK_URL,
+        data=data,
+        headers={"Content-Type": "application/json"},
+    )
+
+    try:
+        urllib.request.urlopen(req, timeout=5)
+        log_event(f"ALERT SENT: {title}")
+    except urllib.error.URLError as exc:
+        log_event(f"ALERT FAILED: {exc}")
+
+
+def run_cmd(cmd: list[str]) -> str:
+    """Run a system command and return its output, logging on error."""
+    try:
+        out = subprocess.check_output(cmd, stderr=subprocess.STDOUT)
+        return out.decode()
+    except subprocess.CalledProcessError as exc:
+        log_event(f"CMD ERROR: {' '.join(cmd)} -> {exc.output.decode().strip()}")
+    except Exception as exc:
+        log_event(f"CMD EXCEPTION: {' '.join(cmd)} -> {exc}")
+    return ""
+
+
+# ================================================================
+#  FIREWALL ENFORCEMENT
+# ================================================================
+
+def block_mac_ebtables(mac: str) -> None:
+    """Block a MAC address at Ethernet layer using ebtables."""
+    mac = mac.upper()
+    log_event(f"DEFENSE: Enforcing ebtables block for MAC {mac}")
+    run_cmd(["sudo", "ebtables", "-I", "INPUT", "1", "-s", mac, "-j", "DROP"])
+    run_cmd(["sudo", "ebtables", "-I", "FORWARD", "1", "-s", mac, "-j", "DROP"])
+
+
+def block_ip_iptables(ip: str, interface: str | None = None) -> None:
+    """Block an IP at layer 3 using iptables/ip6tables."""
+    try:
+        ip_obj = ipaddress.ip_address(ip)
+    except Exception:
+        log_event(f"[SKIP] Invalid IP address: {ip}")
+        return
+
+    if ip_obj.version == 6:
+        if interface:
+            log_event(f"DEFENSE: Enforcing ip6tables block for {ip} on {interface}")
+            run_cmd(["sudo", "ip6tables", "-I", "INPUT", "1", "-s", ip, "-i", interface, "-j", "DROP"])
+            run_cmd(["sudo", "ip6tables", "-I", "FORWARD", "1", "-s", ip, "-i", interface, "-j", "DROP"])
+        else:
+            log_event(f"[SKIP] IPv6 block skipped (missing interface): {ip}")
+    else:
+        log_event(f"DEFENSE: Enforcing iptables block for {ip}")
+        run_cmd(["sudo", "iptables", "-I", "INPUT", "1", "-s", ip, "-j", "DROP"])
+        run_cmd(["sudo", "iptables", "-I", "FORWARD", "1", "-s", ip, "-j", "DROP"])
+
+
+# ================================================================
+#  NEIGHBOR TABLE MONITORING
+# ================================================================
+
+def parse_ip_neigh(output: str) -> list[dict]:
+    """
+    Parse `ip neigh show` output.
+
+    Example lines:
+      192.168.1.10 dev eth0 lladdr 00:11:22:33:44:55 REACHABLE
+      fe80::abcd dev eth0 lladdr 00:11:22:33:44:55 STALE
+    """
+    entries: list[dict] = []
+
+    for line in output.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+
+        try:
+            ip = parts[0]
+
+            # Interface
+            if "dev" in parts:
+                dev_idx = parts.index("dev")
+                dev = parts[dev_idx + 1] if dev_idx + 1 < len(parts) else None
+            else:
+                dev = None
+
+            mac = None
+            state = parts[-1] if parts else ""
+
+            if "lladdr" in parts:
+                idx = parts.index("lladdr")
+                if idx + 1 < len(parts):
+                    mac = parts[idx + 1]
+
+            if mac:
+                entries.append(
+                    {
+                        "ip": ip,
+                        "dev": dev,
+                        "mac": mac.upper(),
+                        "state": state,
+                    }
+                )
+        except Exception:
+            continue
+
+    return entries
+
+
+def get_neighbors() -> list[dict]:
+    """Collect neighbors from IPv4 and IPv6 tables."""
+    entries: list[dict] = []
+
+    out4 = run_cmd(["ip", "-4", "neigh", "show"])
+    out6 = run_cmd(["ip", "-6", "neigh", "show"])
+
+    entries.extend(parse_ip_neigh(out4))
+    entries.extend(parse_ip_neigh(out6))
+
+    # Deduplicate by MAC|IP
+    seen: set[str] = set()
+    unique: list[dict] = []
+
+    for e in entries:
+        key = f"{e['mac']}|{e['ip']}"
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(e)
+
+    return unique
+
+
+# ================================================================
+#  POLICY & ENFORCEMENT LOGIC
+# ================================================================
+
+def is_approved_mac(mac: str) -> bool:
+    return mac.upper() in APPROVED_MACS
+
+
+def is_explicitly_blocked_mac(mac: str) -> bool:
+    return mac.upper() in BLOCKED_MACS
+
+
+def format_device_message(prefix: str, entry: dict) -> str:
+    mac = entry.get("mac", "UNKNOWN")
+    ip = entry.get("ip", "UNKNOWN")
+    dev = entry.get("dev", "UNKNOWN")
+    state = entry.get("state", "UNKNOWN")
+    return (
+        f"{prefix}\n"
+        f"  MAC:   {mac}\n"
+        f"  IP:    {ip}\n"
+        f"  DEV:   {dev}\n"
+        f"  STATE: {state}"
+    )
+
+
+def enforce_block(entry: dict, seen_blocked: dict[str, bool], reason: str) -> None:
+    """
+    Unified enforcement path:
+      - logs
+      - webhook
+      - MAC/IP blocks
+      - idempotent via seen_blocked
+    """
+    mac = entry.get("mac", "").upper()
+    ip = entry.get("ip", "")
+    dev = entry.get("dev", None)
+
+    key = f"{mac}|{ip}"
+    if not mac or not ip:
+        log_event(f"[SKIP] Incomplete entry for enforcement: {entry}")
+        return
+
+    if key in seen_blocked:
+        return
+
+    msg = format_device_message(reason, entry)
+    log_event(msg)
+    send_webhook_alert(reason, msg)
+
+    # Enforce MAC block
+    block_mac_ebtables(mac)
+
+    # Enforce IP block
+    block_ip_iptables(ip, dev)
+
+    seen_blocked[key] = True
+
+
+def neighbor_monitor_loop(seen_blocked: dict[str, bool]) -> None:
+    """
+    Poll neighbor tables, detect unapproved or explicitly blocked devices,
+    and enforce blocks via enforce_block().
+    """
+    log_event("NetGuard neighbor monitor started.")
+
+    while True:
+        neighbors = get_neighbors()
+
+        for entry in neighbors:
+            mac = entry["mac"]
+
+            # Explicit blocklist has priority
+            if is_explicitly_blocked_mac(mac):
+                enforce_block(entry, seen_blocked, "EXPLICIT BLOCKLIST DEVICE")
+                continue
+
+            # Approved devices are ignored
+            if is_approved_mac(mac):
+                continue
+
+            # Everything else is unapproved
+            enforce_block(entry, seen_blocked, "UNAPPROVED DEVICE")
+
+        time.sleep(SCAN_INTERVAL)
+
+
+# ================================================================
+#  ARP SPOOF DETECTION
+# ================================================================
+
+try:
+    from scapy.all import sniff, ARP  # type: ignore
+    SCAPY_AVAILABLE = True
+except Exception:
+    SCAPY_AVAILABLE = False
+
+
+def arp_packet_handler(pkt, ip_mac_map: dict[str, str], seen_blocked: dict[str, bool]) -> None:
+    """Handle ARP packets and detect spoofing."""
+    if ARP not in pkt:
+        return
+
+    arp = pkt[ARP]
+
+    # ARP reply (is-at)
+    if arp.op != 2:
+        return
+
+    ip = arp.psrc
+    mac = arp.hwsrc.upper()
+
+    # Interface may not always map directly; leave None for now
+    entry = {
+        "ip": ip,
+        "mac": mac,
+        "dev": ARP_INTERFACE_FILTER or "unknown",
+        "state": "ARP",
+    }
+
+    if ip not in ip_mac_map:
+        ip_mac_map[ip] = mac
+        log_event(f"[ARP] Learned {ip} → {mac}")
+        return
+
+    known_mac = ip_mac_map[ip]
+    if known_mac != mac:
+        reason = f"ARP SPOOFING DETECTED (IP conflict: {ip} was {known_mac}, now {mac})"
+        log_event(reason)
+        enforce_block(entry, seen_blocked, "ARP SPOOFING DETECTED")
+
+
+def arp_spoof_monitor_loop(seen_blocked: dict[str, bool]) -> None:
+    """Continuous ARP spoof detection using scapy sniff."""
+    if not SCAPY_AVAILABLE:
+        log_event("[WARN] ARP spoof detection disabled (scapy not available).")
+        return
+
+    if not ENABLE_ARP_SPOOF_DETECTION:
+        log_event("[INFO] ARP spoof detection disabled by configuration.")
+        return
+
+    log_event("[*] NetGuard ARP spoof monitor started.")
+
+    ip_mac_map: dict[str, str] = {}
+
+    # Build BPF filter
+    bpf_filter = "arp"
+    # Interface selection is handled by sniff(iface=...) if needed
+
+    sniff_kwargs = {
+        "filter": bpf_filter,
+        "prn": lambda pkt: arp_packet_handler(pkt, ip_mac_map, seen_blocked),
+        "store": 0,
+    }
+
+    if ARP_INTERFACE_FILTER:
+        sniff_kwargs["iface"] = ARP_INTERFACE_FILTER
+
+    try:
+        sniff(**sniff_kwargs)
+    except Exception as exc:
+        log_event(f"[ERROR] ARP spoof monitor error: {exc}")
+
+
+# ================================================================
+#  ENTRY POINT
+# ================================================================
+
+def check_dependencies() -> None:
+    """Log warnings for missing critical commands."""
+    for cmd in ("ip", "iptables", "ebtables", "ip6tables"):
+        if not shutil.which(cmd):
+            log_event(f"[WARN] Command not found in PATH: {cmd}")
+
+
+def monitor() -> None:
+    """NetGuard main orchestration: neighbor monitoring + ARP spoof detection."""
+    log_event("NetGuard started. Defensive monitoring engaged.")
+    send_webhook_alert("NetGuard started", "Monitoring has begun on this host.")
+
+    check_dependencies()
+
+    # Shared state of already-blocked devices (MAC|IP)
+    seen_blocked: dict[str, bool] = {}
+
+    # Start ARP spoof monitor in background
+    arp_thread = threading.Thread(
+        target=arp_spoof_monitor_loop,
+        args=(seen_blocked,),
+        daemon=True,
+    )
+    arp_thread.start()
+
+    # Run neighbor monitoring in foreground (so systemd can track it)
+    try:
+        neighbor_monitor_loop(seen_blocked)
+    except KeyboardInterrupt:
+        log_event("NetGuard stopped by user.")
+    except Exception as exc:
+        log_event(f"[FATAL] Monitor error: {exc}")
+
+
+if __name__ == "__main__":
+    monitor()
